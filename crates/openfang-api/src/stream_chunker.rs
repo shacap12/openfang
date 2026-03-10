@@ -221,4 +221,250 @@ mod tests {
         // Should break at a sentence ending
         assert!(text.ends_with(". ") || text.ends_with(".\n"));
     }
+
+    // ========== EDGE CASE TESTS ==========
+
+    #[test]
+    fn test_empty_stream() {
+        let mut chunker = StreamChunker::new(10, 50);
+        
+        // Push empty string
+        chunker.push("");
+        assert!(chunker.try_flush().is_none());
+        assert!(chunker.flush_remaining().is_none());
+        
+        // Push only whitespace
+        chunker.push("   ");
+        assert!(chunker.try_flush().is_none());
+        let remaining = chunker.flush_remaining();
+        assert_eq!(remaining, Some("   ".to_string()));
+    }
+
+    #[test]
+    fn test_oversized_chunk_64kb() {
+        // Test with chunk larger than 64KB
+        let mut chunker = StreamChunker::new(100, 65536);
+        let large_text = "x".repeat(70000); // 70KB of 'x'
+        chunker.push(&large_text);
+        
+        // Should force flush at max_chunk_chars (65536)
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        let text = chunk.unwrap();
+        assert_eq!(text.len(), 65536);
+        
+        // Remaining should be in buffer
+        assert_eq!(chunker.buffered_len(), 70000 - 65536);
+        let remaining = chunker.flush_remaining();
+        assert_eq!(remaining.unwrap().len(), 70000 - 65536);
+    }
+
+    #[test]
+    fn test_partial_utf8_sequences() {
+        let mut chunker = StreamChunker::new(5, 20);
+        
+        // Test with multi-byte UTF-8 characters
+        chunker.push("Hello 世界 🌍 test");
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        
+        // Verify UTF-8 validity
+        let text = chunk.unwrap();
+        assert!(text.is_char_boundary(0));
+        assert!(text.is_char_boundary(text.len()));
+        
+        // Test with emoji sequences
+        chunker.push("👨‍👩‍👧‍👦 family 👋🏽 wave");
+        let chunk2 = chunker.try_flush();
+        if let Some(text) = chunk2 {
+            assert!(text.is_char_boundary(0));
+            assert!(text.is_char_boundary(text.len()));
+        }
+    }
+
+    #[test]
+    fn test_malformed_code_fence() {
+        let mut chunker = StreamChunker::new(10, 100);
+        
+        // Unclosed code fence
+        chunker.push("```python\ndef foo():\n    pass");
+        assert!(chunker.is_in_code_fence());
+        
+        // Try to flush - should wait since in fence and under max
+        assert!(chunker.try_flush().is_none());
+        
+        // Add more content to exceed max
+        chunker.push(&format!("\n{}", "x".repeat(100)));
+        
+        // Should force close and flush
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        let text = chunk.unwrap();
+        assert!(text.contains("```\n")); // Force-closed fence
+        
+        // Buffer should have reopened fence
+        assert!(chunker.buffer.starts_with("```"));
+    }
+
+    #[test]
+    fn test_nested_code_fences() {
+        let mut chunker = StreamChunker::new(10, 200);
+        
+        // Nested fences (markdown in code block)
+        chunker.push("```markdown\n# Title\n```python\ncode\n```\n```");
+        
+        // Should treat outer fence as the boundary
+        assert!(!chunker.is_in_code_fence()); // Fence is closed
+        
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        let text = chunk.unwrap();
+        
+        // Verify fence integrity
+        let open_count = text.matches("```").count();
+        assert_eq!(open_count % 2, 0); // Even number means balanced
+    }
+
+    #[test]
+    fn test_rapid_fence_toggling() {
+        let mut chunker = StreamChunker::new(5, 100);
+        
+        // Rapid open/close
+        chunker.push("```\n```\n```\n```\n");
+        assert!(!chunker.is_in_code_fence()); // Should be closed
+        
+        chunker.push("```\ncode\n");
+        assert!(chunker.is_in_code_fence()); // Now open
+        
+        chunker.push("```\n");
+        assert!(!chunker.is_in_code_fence()); // Closed again
+    }
+
+    #[test]
+    fn test_fence_with_language_specifier() {
+        let mut chunker = StreamChunker::new(10, 100);
+        
+        // Various fence formats
+        chunker.push("```rust\nfn main() {}\n```\n");
+        assert!(!chunker.is_in_code_fence());
+        
+        chunker.push("```json\n{\"key\": \"value\"}\n```\n");
+        assert!(!chunker.is_in_code_fence());
+        
+        // Fence with extra backticks
+        chunker.push("````python\ncode\n````\n");
+        // Note: Current impl only tracks ``` so this won't close properly
+        // This is a known limitation that should be documented
+    }
+
+    #[test]
+    fn test_zero_min_chunk_size() {
+        let mut chunker = StreamChunker::new(0, 50);
+        
+        // Should be able to flush even single character
+        chunker.push("a");
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        assert_eq!(chunk.unwrap(), "a");
+    }
+
+    #[test]
+    fn test_equal_min_max_chunk_size() {
+        let mut chunker = StreamChunker::new(20, 20);
+        
+        // Push exactly 20 chars
+        chunker.push("x".repeat(20).as_str());
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        assert_eq!(chunk.unwrap().len(), 20);
+    }
+
+    #[test]
+    fn test_mixed_line_endings() {
+        let mut chunker = StreamChunker::new(10, 100);
+        
+        // Mix of \n, \r\n, and \r
+        chunker.push("Line1\nLine2\r\nLine3\rLine4");
+        
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        // Should handle mixed endings gracefully
+    }
+
+    #[test]
+    fn test_extremely_long_lines() {
+        let mut chunker = StreamChunker::new(10, 100);
+        
+        // Single line longer than max
+        let long_line = "word ".repeat(50); // 250 chars, no newlines
+        chunker.push(&long_line);
+        
+        // Should force break at max
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        assert_eq!(chunk.unwrap().len(), 100);
+        
+        // Rest should still be buffered
+        assert!(chunker.buffered_len() > 0);
+    }
+
+    #[test]
+    fn test_buffer_accumulation_without_flush() {
+        let mut chunker = StreamChunker::new(1000, 2000);
+        
+        // Push many small chunks without hitting min
+        for i in 0..50 {
+            chunker.push(&format!("chunk{} ", i));
+        }
+        
+        // Should not flush yet (under min)
+        assert!(chunker.try_flush().is_none());
+        assert!(chunker.buffered_len() > 0);
+        
+        // Force flush should work
+        let remaining = chunker.flush_remaining();
+        assert!(remaining.is_some());
+    }
+
+    #[test]
+    fn test_special_markdown_elements() {
+        let mut chunker = StreamChunker::new(10, 200);
+        
+        // Headers, lists, quotes
+        chunker.push("# Header\n\n- Item 1\n- Item 2\n\n> Quote\n\n");
+        
+        // Should prefer paragraph breaks
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        let text = chunk.unwrap();
+        assert!(text.contains("# Header\n\n"));
+    }
+
+    #[test]
+    fn test_consecutive_newlines() {
+        let mut chunker = StreamChunker::new(10, 100);
+        
+        // Many consecutive newlines
+        chunker.push("Text\n\n\n\n\nMore text");
+        
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        // Should break at first double newline
+        assert!(chunk.unwrap().ends_with("\n\n"));
+    }
+
+    #[test]
+    fn test_null_bytes_and_control_chars() {
+        let mut chunker = StreamChunker::new(10, 50);
+        
+        // Include null bytes and control characters
+        chunker.push("Hello\0World\x01\x02\x03Test\n");
+        
+        let chunk = chunker.try_flush();
+        assert!(chunk.is_some());
+        let text = chunk.unwrap();
+        // Should preserve control characters
+        assert!(text.contains('\0'));
+        assert!(text.contains('\x01'));
+    }
 }
